@@ -1,0 +1,95 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - '**'
+
+permissions:
+  contents: write
+
+env:
+  NODE_VERSION: 22.24.0
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci --no-audit --no-fund
+
+      - run: npm run build
+
+      # main.mjs 用 --packages=external 打包，运行时依赖 vendor/ 与 node_modules。
+      # 先裁剪掉 devDependencies，再组装成一份两个版本共用的运行时目录。
+      - name: Stage runtime files
+        run: |
+          set -euo pipefail
+          npm prune --omit=dev --no-audit --no-fund
+          mkdir -p stage
+          cp main.mjs main.cjs package.json package-lock.json stage/
+          cp -r vendor stage/vendor
+          mkdir -p stage/node_modules
+          rsync -a --exclude='.bin' node_modules/ stage/node_modules/
+
+      - name: Build noxk-lite
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp -r stage dist/noxk-lite
+          cat > dist/noxk-lite/start.bat <<'BAT'
+          @echo off
+          cd /d "%~dp0"
+          where node >nul 2>nul
+          if errorlevel 1 (
+            echo Node.js not found. Install Node.js 22 or newer, or use the "noxk" archive.
+            echo https://nodejs.org/
+            pause
+            exit /b 1
+          )
+          node main.mjs %*
+          if errorlevel 1 pause
+          BAT
+          (cd dist && zip -qr noxk-lite.zip noxk-lite)
+
+      - name: Build noxk
+        run: |
+          set -euo pipefail
+          curl -fsSL -o node.zip "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-win-x64.zip"
+          unzip -q node.zip
+          cp -r stage dist/noxk
+          mv "node-v${NODE_VERSION}-win-x64" dist/noxk/node
+          cat > dist/noxk/start.bat <<'BAT'
+          @echo off
+          cd /d "%~dp0"
+          set "PATH=%~dp0node;%PATH%"
+          node main.mjs %*
+          if errorlevel 1 pause
+          BAT
+          (cd dist && zip -qr noxk.zip noxk)
+
+      - name: Smoke test archives
+        run: |
+          set -euo pipefail
+          rm -rf smoke && mkdir smoke
+          (cd smoke && unzip -q ../dist/noxk-lite.zip && unzip -q ../dist/noxk.zip)
+          node smoke/noxk-lite/main.mjs --help >/dev/null
+          node smoke/noxk/main.mjs --help >/dev/null
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if ! gh release view --repo "$GITHUB_REPOSITORY" -- "$TAG" >/dev/null 2>&1; then
+            gh release create --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes '' -- "$TAG"
+          fi
+          gh release upload --repo "$GITHUB_REPOSITORY" --clobber -- "$TAG" dist/noxk.zip dist/noxk-lite.zip

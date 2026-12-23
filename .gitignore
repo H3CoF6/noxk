@@ -1,0 +1,11 @@
+node_modules/
+main.mjs
+check-sso.mjs
+.eams-debug.log
+.eams-session.json
+.eams-session.*.tmp
+login_eams.txt
+.eams-final-*/
+.rs-challenge/
+
+output/

@@ -1,0 +1,27 @@
+name: EAMS SSO check
+
+on:
+  schedule:
+    - cron: '0 16 * * *' # 00:00 Asia/Shanghai
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci --no-audit --no-fund
+
+      # 与真实登录走同一条 rs-core 求解路径，替代原来的 Playwright 浏览器探测。
+      - name: Check whether EAMS reaches SSO
+        run: npm run check:sso
