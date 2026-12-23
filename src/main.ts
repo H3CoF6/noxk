@@ -1,4 +1,4 @@
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, extname, join, resolve } from "node:path";
 import { ensureEamsLogin } from "./auth.ts";
 import { CountsError, fetchElectionProfiles, fetchLessonCounts } from "./counts.ts";
@@ -308,24 +308,48 @@ async function runLessons(
   let done = 0;
   let lastDetail = `共 ${total} 门`;
   const limitCache = new Map<string, Promise<string>>();
+  const stop = new AbortController();
+  const crawlSignal = AbortSignal.any([signal, stop.signal]);
+  const workerCount = Math.min(options.workers, total);
+  const failureThreshold = Math.max(workerCount * 2, 6);
+  let consecutiveFailures = 0;
+  let fatalMessage: string | undefined;
 
   terminal.task(label, 0, total, lastDetail);
-  const workerCount = Math.min(options.workers, total);
   const workers = Array.from({ length: workerCount }, async () => {
     while (true) {
       signal.throwIfAborted();
+      if (stop.signal.aborted) return;
       const index = next++;
       if (index >= total) return;
       const lessonId = options.lessonIds[index];
       terminal.task(label, done, total, `正在获取 ${lessonId}`);
       try {
-        const info = await fetchLessonInfo(session, lessonId, signal, limitCache);
+        const info = await fetchLessonInfo(session, lessonId, crawlSignal, limitCache);
         results[index] = info;
         lastDetail = `${lessonId} ${info.courseName}`;
+        consecutiveFailures = 0;
       } catch (error) {
         if (signal.aborted) throw error;
-        failures.push({ lessonId, message: errorMessage(error) });
+        if (stop.signal.aborted) return;
+        const message = errorMessage(error);
+        failures.push({ lessonId, message });
         lastDetail = `${lessonId} 获取失败`;
+        if (isFatalLessonError(error)) {
+          fatalMessage = `遇到风控或登录失效，已停止爬取：${message}`;
+          stop.abort();
+          done++;
+          terminal.task(label, done, total, lastDetail);
+          return;
+        }
+        consecutiveFailures++;
+        if (consecutiveFailures >= failureThreshold) {
+          fatalMessage = `连续 ${consecutiveFailures} 门课程获取失败，疑似触发风控或服务异常，已停止爬取：${message}`;
+          stop.abort();
+          done++;
+          terminal.task(label, done, total, lastDetail);
+          return;
+        }
       }
       done++;
       terminal.task(label, done, total, lastDetail);
@@ -334,6 +358,7 @@ async function runLessons(
   await Promise.all(workers);
 
   const lessons = results.filter((item): item is LessonInfo => item !== undefined);
+  const skipped = total - lessons.length - failures.length;
   const order = new Map(options.lessonIds.map((id, index) => [id, index]));
   failures.sort((a, b) => (order.get(a.lessonId) ?? 0) - (order.get(b.lessonId) ?? 0));
 
@@ -342,17 +367,33 @@ async function runLessons(
   terminal.task("正在写入输出文件", total, total, `${options.format} → ${basename(filePath)}`);
   writeLessonsOutput(filePath, options.format, lessons);
 
+  let failureLogPath: string | undefined;
+  if (failures.length) {
+    failureLogPath = `${filePath.slice(0, filePath.length - extname(filePath).length)}.failures.json`;
+    writeFileSync(failureLogPath, `${JSON.stringify({
+      generatedAt: new Date().toISOString(),
+      total,
+      success: lessons.length,
+      failed: failures.length,
+      skipped,
+      fatal: fatalMessage ?? null,
+      failures,
+    }, null, 2)}\n`);
+  }
+
   const elapsed = ((Date.now() - started) / 1000).toFixed(1);
   const success = failures.length === 0;
   const details: DetailItem[] = [
     { label: "输出", value: filePath },
-    { label: "格式", value: `${options.format} · 成功 ${lessons.length} 条 · 失败 ${failures.length} 条` },
+    { label: "格式", value: `${options.format} · 成功 ${lessons.length} 条 · 失败 ${failures.length} 条${skipped ? ` · 跳过 ${skipped} 条` : ""}` },
   ];
+  if (fatalMessage) details.push({ label: "中止", value: fatalMessage });
+  if (failureLogPath) details.push({ label: "日志", value: failureLogPath });
   if (failures.length) {
     const shown = failures.slice(0, 3).map(item => `${item.lessonId}: ${clip(item.message, 60)}`).join("；");
     details.push({ label: "失败", value: failures.length > 3 ? `${shown}；等 ${failures.length} 个` : shown });
   }
-  terminal.finish(`${success ? "课程详情已获取" : "课程详情部分获取"} · 耗时 ${elapsed}s`, success, details);
+  terminal.finish(`${fatalMessage ? "课程详情获取已中止" : success ? "课程详情已获取" : "课程详情部分获取"} · 耗时 ${elapsed}s`, success, details);
 
   if (lessons.length) {
     const previewRows = lessons.slice(0, 5).map((info) => [
@@ -439,6 +480,17 @@ function formatTimestamp(date: Date): string {
 
 function clip(value: string, maxWidth: number): string {
   return value.length > maxWidth ? `${value.slice(0, maxWidth - 1)}…` : value;
+}
+
+function isFatalLessonError(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  while (current instanceof Error && !seen.has(current)) {
+    seen.add(current);
+    if (current instanceof EamsError && current.fatal) return true;
+    current = current.cause;
+  }
+  return false;
 }
 
 function errorMessage(error: unknown): string {

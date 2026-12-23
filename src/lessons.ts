@@ -231,6 +231,7 @@ async function resolveLimitCalls(
         }
       } catch (error) {
         if (signal.aborted) throw error;
+        if (error instanceof EamsError && error.fatal) throw error;
         // 限制条件补充失败时保留页面原始值（通常为空），不影响主信息。
       }
       return "";
